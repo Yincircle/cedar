@@ -114,9 +114,14 @@ pub enum PolicySetPolicyRemovalError {
 impl PolicySet {
     /// Create a fresh empty `PolicySet`
     pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reserve space for executable policies and their template bodies.
+    pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            templates: LinkedHashMap::new(),
-            links: LinkedHashMap::new(),
+            templates: LinkedHashMap::with_capacity(capacity),
+            links: LinkedHashMap::with_capacity(capacity),
             template_to_links_map: LinkedHashMap::new(),
         }
     }

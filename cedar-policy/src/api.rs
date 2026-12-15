@@ -3074,7 +3074,15 @@ impl PolicySet {
     pub fn from_policies(
         policies: impl IntoIterator<Item = Policy>,
     ) -> Result<Self, PolicySetError> {
-        let mut set = Self::new();
+        let policies = policies.into_iter();
+        // A large or infinite iterator can fail on its second item (duplicate ID).
+        // Bound the initial allocation and grow normally for larger sets.
+        let capacity = policies.size_hint().0.min(4096);
+        let mut set = Self {
+            ast: ast::PolicySet::with_capacity(capacity),
+            policies: LinkedHashMap::with_capacity(capacity),
+            templates: LinkedHashMap::new(),
+        };
         for policy in policies {
             set.add(policy)?;
         }
@@ -6678,6 +6686,15 @@ mod test_lossless {
         assert_eq!(
             linked.try_into_pst().unwrap(),
             expected.try_into_pst().unwrap()
+        );
+    }
+
+    #[test]
+    fn unbounded_iterator_still_reports_duplicate_id() {
+        let p = Policy::parse(None, "permit(principal, action, resource);").unwrap();
+        assert_matches!(
+            PolicySet::from_policies(std::iter::repeat(p)),
+            Err(super::PolicySetError::AlreadyDefined(_))
         );
     }
 

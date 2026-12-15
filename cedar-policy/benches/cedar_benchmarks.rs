@@ -173,6 +173,9 @@ fn cached_policies(c: &mut Criterion) {
         group.bench_function(format!("template_clone/{bytes}"), |b| {
             b.iter(|| black_box(&template).clone())
         });
+        group.bench_function(format!("from_policies/{bytes}"), |b| {
+            b.iter(|| PolicySet::from_policies(black_box(&policies).iter().cloned()).unwrap())
+        });
     }
     group.finish();
 }
