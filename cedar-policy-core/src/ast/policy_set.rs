@@ -18,7 +18,7 @@ use super::{
     EntityUID, LinkingError, Policy, PolicyID, SlotId, StaticPolicy, Template,
     TemplateValidationError,
 };
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use linked_hash_map::{Entry, LinkedHashMap};
 use linked_hash_set::LinkedHashSet;
 
@@ -44,8 +44,8 @@ pub struct PolicySet {
     links: LinkedHashMap<PolicyID, Policy>,
 
     /// Map from a template `PolicyID` to the set of `PolicyID`s in `links` that are linked to that template.
-    /// There is a key `t` iff `templates` contains the key `t`. The value of `t` will be a (possibly empty)
-    /// set of every `p` in `links` s.t. `p.template().id() == t`.
+    /// Every template has an entry (possibly empty), except when its only link
+    /// is a static policy with the same ID. That self-link is implicit in `links`.
     template_to_links_map: LinkedHashMap<PolicyID, LinkedHashSet<PolicyID>>,
 }
 
@@ -143,24 +143,20 @@ impl PolicySet {
         Self {
             templates,
             links,
-            template_to_links_map,
+            // Callers may supply a complete index, including static self-links.
+            template_to_links_map: template_to_links_map
+                .into_iter()
+                .filter(|(id, ids)| !(ids.len() == 1 && ids.contains(id)))
+                .collect(),
         }
     }
 
     /// Create a `PolicySet` containing a single policy.
     pub fn singleton(p: Policy) -> Self {
-        let t = p.template_arc();
-
-        let templates = std::iter::once((t.id().clone(), t.clone())).collect();
-        let template_to_links_map =
-            std::iter::once((t.id().clone(), std::iter::once(p.id().clone()).collect())).collect();
-        let links = std::iter::once((p.id().clone(), p)).collect();
-
-        Self {
-            templates,
-            links,
-            template_to_links_map,
-        }
+        let mut set = Self::with_capacity(1);
+        #[expect(clippy::expect_used, reason = "an empty set has no conflicting IDs")]
+        set.add(p).expect("first policy cannot conflict");
+        set
     }
 
     /// Add a `Policy` to the `PolicySet`.
@@ -184,7 +180,7 @@ impl PolicySet {
         };
 
         let link_ventry = match self.links.entry(policy.id().clone()) {
-            Entry::Vacant(ventry) => Some(ventry),
+            Entry::Vacant(ventry) => ventry,
             Entry::Occupied(oentry) => {
                 return Err(PolicySetError::Occupied {
                     id: oentry.key().clone(),
@@ -195,23 +191,44 @@ impl PolicySet {
         // if we get here, there will be no errors.  So actually do the
         // insertions.
         if let Some(ventry) = template_ventry {
-            self.template_to_links_map.insert(
-                t.id().clone(),
-                std::iter::once(policy.id().clone()).collect(),
-            );
+            if !policy.is_static() {
+                self.template_to_links_map.insert(
+                    t.id().clone(),
+                    std::iter::once(policy.id().clone()).collect(),
+                );
+            }
             ventry.insert(t);
         } else {
-            //`template_ventry` is None, so `templates` has `t` and we never use the `HashSet::new()`
-            self.template_to_links_map
-                .entry(t.id().clone())
-                .or_default()
-                .insert(policy.id().clone());
+            Self::index_link(
+                &mut self.template_to_links_map,
+                t.id().clone(),
+                policy.id().clone(),
+            );
         }
-        if let Some(ventry) = link_ventry {
-            ventry.insert(policy);
-        }
+        link_ventry.insert(policy);
 
         Ok(())
+    }
+
+    /// Add a link to a template already in the set. Core callers can link a
+    /// slotless template, so a previously implicit self-link must stay first.
+    fn index_link(
+        index: &mut LinkedHashMap<PolicyID, LinkedHashSet<PolicyID>>,
+        tid: PolicyID,
+        pid: PolicyID,
+    ) {
+        match index.entry(tid) {
+            Entry::Occupied(entry) if entry.key() == &pid && entry.get().is_empty() => {
+                entry.remove();
+            }
+            Entry::Occupied(mut entry) => {
+                entry.get_mut().insert(pid);
+            }
+            Entry::Vacant(entry) => {
+                let self_link = entry.key().clone();
+                entry.insert([self_link, pid].into_iter().collect());
+            }
+        }
     }
 
     /// Helper function for `merge_policyset` to check if the `PolicyID` pid
@@ -311,6 +328,30 @@ impl PolicySet {
         // either there are no conflicting policy ids
         // or we should rename conflicting policy ids (using renaming) to avoid conflicting policy ids
         for (pid, other_template) in &other.templates {
+            let tid = renaming.get(pid).unwrap_or(pid);
+            // Merge the reverse index before inserting the template, while we
+            // can still distinguish an absent template from an implicit link.
+            let current = self.template_to_links_map.remove(tid);
+            if let Some(incoming) = other.template_to_links_map.get(pid) {
+                let implicit = current.is_none() && self.templates.contains_key(tid);
+                if !implicit || !incoming.is_empty() {
+                    let mut ids = current.unwrap_or_default();
+                    if implicit {
+                        ids.insert(tid.clone());
+                    }
+                    ids.extend(
+                        incoming
+                            .iter()
+                            .map(|id| renaming.get(id).unwrap_or(id).clone()),
+                    );
+                    self.template_to_links_map.insert(tid.clone(), ids);
+                }
+            } else if let Some(mut ids) = current.filter(|ids| !ids.is_empty()) {
+                // The incoming self-link is only explicit alongside other links.
+                ids.insert(tid.clone());
+                self.template_to_links_map.insert(tid.clone(), ids);
+            }
+
             if let Some(new_pid) = renaming.get(pid) {
                 self.templates.insert(
                     new_pid.clone(),
@@ -341,17 +382,6 @@ impl PolicySet {
                 _ => other_policy,
             };
             self.links.insert(new_pid, other_policy);
-        }
-        for (tid, other_template_link_set) in &other.template_to_links_map {
-            let tid = renaming.get(tid).unwrap_or(tid);
-            let mut this_template_link_set =
-                self.template_to_links_map.remove(tid).unwrap_or_default();
-            for pid in other_template_link_set {
-                let pid = renaming.get(pid).unwrap_or(pid);
-                this_template_link_set.insert(pid.clone());
-            }
-            self.template_to_links_map
-                .insert(tid.clone(), this_template_link_set);
         }
         Ok(renaming)
     }
@@ -397,12 +427,6 @@ impl PolicySet {
             self.links.entry(t.id().clone()),
         ) {
             (Entry::Vacant(templates_entry), Entry::Vacant(links_entry)) => {
-                self.template_to_links_map.insert(
-                    t.id().clone(),
-                    vec![p.id().clone()]
-                        .into_iter()
-                        .collect::<LinkedHashSet<PolicyID>>(),
-                );
                 templates_entry.insert(t);
                 links_entry.insert(p);
                 Ok(())
@@ -482,8 +506,13 @@ impl PolicySet {
         template_id: &PolicyID,
     ) -> Result<impl Iterator<Item = &PolicyID>, PolicySetGetLinksError> {
         match self.template_to_links_map.get(template_id) {
-            Some(s) => Ok(s.iter()),
-            None => Err(PolicySetGetLinksError::MissingTemplate(template_id.clone())),
+            Some(s) => Ok(Either::Left(s.iter())),
+            None => self
+                .links
+                .get(template_id)
+                .filter(|p| p.is_static())
+                .map(|p| Either::Right(std::iter::once(p.id())))
+                .ok_or_else(|| PolicySetGetLinksError::MissingTemplate(template_id.clone())),
         }
     }
 
@@ -513,11 +542,7 @@ impl PolicySet {
             self.templates.entry(new_id.clone()),
         ) {
             (Entry::Vacant(links_entry), Entry::Vacant(_)) => {
-                //We will never use the .or_default() because we just found `t` above
-                self.template_to_links_map
-                    .entry(template_id)
-                    .or_default()
-                    .insert(new_id);
+                Self::index_link(&mut self.template_to_links_map, template_id, new_id);
                 Ok(links_entry.insert(r))
             }
             (Entry::Occupied(oentry), _) => Err(LinkingError::PolicyIdConflict {
@@ -540,7 +565,12 @@ impl PolicySet {
             Some(p) => {
                 #[expect(clippy::panic, reason = "every linked policy should have a template")]
                 match self.template_to_links_map.entry(p.template().id().clone()) {
-                    Entry::Occupied(t) => t.into_mut().remove(policy_id),
+                    Entry::Occupied(mut t) => {
+                        t.get_mut().remove(policy_id);
+                        if t.get().len() == 1 && t.get().contains(p.template().id()) {
+                            t.remove();
+                        }
+                    }
                     Entry::Vacant(_) => {
                         panic!("No template found for linked policy")
                     }
@@ -854,6 +884,62 @@ mod test {
     }
 
     #[test]
+    fn merge_static_and_slotless_template() {
+        let id = PolicyID::from_string("p");
+        let policy: Policy =
+            parser::parse_policy(Some(id.clone()), "permit(principal, action, resource);")
+                .unwrap()
+                .into();
+        let mut template = PolicySet::new();
+        template.add_template(policy.template().clone()).unwrap();
+        let singleton = PolicySet::singleton(policy.clone());
+        assert!(singleton.template_to_links_map.is_empty());
+        assert!(template.get_linked_policies(&id).unwrap().next().is_none());
+
+        for (mut left, right) in [
+            (singleton.clone(), &template),
+            (template.clone(), &singleton),
+        ] {
+            left.merge_policyset(right, false).unwrap();
+            assert!(left.get_linked_policies(&id).unwrap().eq([&id]));
+            assert_eq!(left, singleton);
+        }
+        template.add(policy).unwrap();
+        assert_eq!(template, singleton);
+    }
+
+    #[test]
+    fn static_link_order_and_unlink() {
+        let id = PolicyID::from_string("p");
+        let link = PolicyID::from_string("link");
+        let policy =
+            parser::parse_policy(Some(id.clone()), "permit(principal, action, resource);").unwrap();
+        let mut singleton = PolicySet::new();
+        singleton.add_static(policy).unwrap();
+        let mut linked = singleton.clone();
+        let extra = linked
+            .link(id.clone(), link.clone(), HashMap::new())
+            .unwrap()
+            .clone();
+        assert!(linked.get_linked_policies(&id).unwrap().eq([&id, &link]));
+        assert!(linked.get_linked_policies(&link).is_err());
+        linked.unlink(&link).unwrap();
+        assert_eq!(linked, singleton);
+        linked.add(extra.clone()).unwrap();
+        assert!(linked.get_linked_policies(&id).unwrap().eq([&id, &link]));
+
+        let mut other = PolicySet::singleton(extra);
+        let mut merged = singleton.clone();
+        merged.merge_policyset(&other, false).unwrap();
+        assert_eq!(merged, linked);
+        other.merge_policyset(&singleton, false).unwrap();
+        assert!(other.get_linked_policies(&id).unwrap().eq([&link, &id]));
+        other.unlink(&link).unwrap();
+        other.remove_static(&id).unwrap();
+        assert!(other.get_linked_policies(&id).is_err());
+    }
+
+    #[test]
     fn policy_merge_no_conflicts() {
         let p1 = parser::parse_policy(
             Some(PolicyID::from_string("policy0")),
@@ -941,6 +1027,7 @@ mod test {
                 if let Some(new_p3) = pset1.get(new_pid1) {
                     assert_eq!(Policy::from(p3).new_id(new_pid1.clone()), new_p3.clone());
                 }
+                assert!(pset1.get_linked_policies(new_pid1).unwrap().eq([new_pid1]));
                 if let Some(new_p4) = pset1.get(&pid2) {
                     assert_eq!(Policy::from(p4), new_p4.clone());
                 }

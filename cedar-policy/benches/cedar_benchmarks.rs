@@ -166,6 +166,7 @@ fn cached_policies(c: &mut Criterion) {
             .collect();
         let policy = policies.first().unwrap();
         let template = Template::parse(None, source("principal == ?principal")).unwrap();
+        let set = PolicySet::from_policies(policies.iter().cloned()).unwrap();
 
         group.bench_function(format!("policy_clone/{bytes}"), |b| {
             b.iter(|| black_box(policy).clone())
@@ -175,6 +176,9 @@ fn cached_policies(c: &mut Criterion) {
         });
         group.bench_function(format!("from_policies/{bytes}"), |b| {
             b.iter(|| PolicySet::from_policies(black_box(&policies).iter().cloned()).unwrap())
+        });
+        group.bench_function(format!("set_clone/{bytes}"), |b| {
+            b.iter(|| black_box(&set).clone())
         });
     }
     group.finish();
