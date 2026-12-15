@@ -629,7 +629,8 @@ impl PolicySet {
 
     /// Attempt to collect an iterator over policies into a PolicySet
     pub fn try_from_iter<T: IntoIterator<Item = Policy>>(iter: T) -> Result<Self, PolicySetError> {
-        let mut set = Self::new();
+        let iter = iter.into_iter();
+        let mut set = Self::with_capacity(iter.size_hint().0.min(4096));
         for p in iter {
             set.add(p)?;
         }

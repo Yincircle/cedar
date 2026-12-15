@@ -181,6 +181,31 @@ fn cached_policies(c: &mut Criterion) {
             b.iter(|| black_box(&set).clone())
         });
     }
+
+    let rich_policy = Policy::parse(
+        Some(PolicyId::new("rich")),
+        r#"@id("rich-policy") @owner("team-auth")
+        permit(
+            principal in Group::"admins",
+            action in [Action::"view", Action::"edit", Action::"delete"],
+            resource is Document
+        ) when {
+            principal.department == resource.department &&
+            context.mfa_authenticated &&
+            !(principal in resource.blocked_users)
+        };"#,
+    )
+    .unwrap();
+    let json_policy =
+        Policy::from_json(Some(PolicyId::new("rich")), rich_policy.to_json().unwrap()).unwrap();
+    let pst_policy = Policy::from_pst(rich_policy.to_pst().unwrap()).unwrap();
+    group.bench_function("json_policy_clone", |b| {
+        b.iter(|| black_box(&json_policy).clone())
+    });
+    group.bench_function("pst_policy_clone", |b| {
+        b.iter(|| black_box(&pst_policy).clone())
+    });
+
     group.finish();
 }
 

@@ -2696,9 +2696,9 @@ impl PolicySet {
                 (
                     PolicyId::new(p.id().clone()),
                     Policy {
-                        lossless: LosslessPolicy::Est(est.get_policy(p.id()).expect(
+                        lossless: LosslessPolicy::Est(Arc::new(est.get_policy(p.id()).expect(
                             "internal invariant violation: policy id exists in asts but not ests",
-                        )),
+                        ))),
                         ast: p.clone(),
                     },
                 )
@@ -2714,9 +2714,9 @@ impl PolicySet {
                 (
                     PolicyId::new(t.id().clone()),
                     Template {
-                        lossless: LosslessTemplate::Est(est.get_template(t.id()).expect(
+                        lossless: LosslessTemplate::Est(Arc::new(est.get_template(t.id()).expect(
                             "internal invariant violation: template id exists in asts but not ests",
-                        )),
+                        ))),
                         ast: t.clone(),
                     },
                 )
@@ -2755,7 +2755,16 @@ impl PolicySet {
     /// [`try_into_pst()`](Self::try_into_pst) will return the original PST
     /// without re-conversion.
     pub fn from_pst(pst_set: pst::PolicySet) -> Result<Self, PolicySetError> {
-        let mut set = Self::new();
+        let policy_capacity = pst_set
+            .policies
+            .len()
+            .saturating_add(pst_set.template_links.len());
+        let template_capacity = pst_set.templates.len();
+        let mut set = Self {
+            ast: ast::PolicySet::with_capacity(policy_capacity.saturating_add(template_capacity)),
+            policies: LinkedHashMap::with_capacity(policy_capacity),
+            templates: LinkedHashMap::with_capacity(template_capacity),
+        };
         for (id, template) in pst_set.templates {
             if id != template.id {
                 return Err(policy_set_errors::InconsistentPolicyId {
@@ -2770,7 +2779,7 @@ impl PolicySet {
                 id.into(),
                 Template {
                     ast: ast_template,
-                    lossless: LosslessTemplate::Pst(template),
+                    lossless: LosslessTemplate::Pst(Arc::new(template)),
                 },
             );
         }
@@ -2789,7 +2798,7 @@ impl PolicySet {
                 id.into(),
                 Policy {
                     ast: ast_policy,
-                    lossless: LosslessPolicy::Pst(pst_policy),
+                    lossless: LosslessPolicy::Pst(Arc::new(pst_policy)),
                 },
             );
         }
@@ -2967,9 +2976,10 @@ impl PolicySet {
             .templates
             .into_iter()
             .map(|(id, template)| {
+                let ast = template.ast;
                 template
                     .lossless
-                    .est(|| template.ast.clone().into())
+                    .into_est(|| ast.into())
                     .map(|est| (id.into(), est))
             })
             .collect::<Result<LinkedHashMap<_, _>, _>>()?;
@@ -3497,7 +3507,7 @@ fn is_static_or_link(
         }
         None => policy
             .lossless
-            .est(&policy.ast)
+            .into_est(policy.ast)
             .map(|est| Either::Left((id.into(), est))),
     }
 }
@@ -3698,7 +3708,7 @@ impl Template {
         }
         Ok(Self {
             ast,
-            lossless: LosslessTemplate::Pst(pst_template),
+            lossless: LosslessTemplate::Pst(Arc::new(pst_template)),
         })
     }
 
@@ -3933,13 +3943,13 @@ impl Template {
             ast: est
                 .clone()
                 .try_into_ast_template_with_depth_limit(id.map(PolicyId::into), depth_limit)?,
-            lossless: LosslessTemplate::Est(est),
+            lossless: LosslessTemplate::Est(Arc::new(est)),
         })
     }
 
     pub(crate) fn from_ast(ast: ast::Template) -> Self {
         Self {
-            lossless: LosslessTemplate::Est(ast.clone().into()),
+            lossless: LosslessTemplate::Est(Arc::new(ast.clone().into())),
             ast,
         }
     }
@@ -4158,7 +4168,7 @@ impl Policy {
         let ast = ast::Policy::try_from(pst_policy.clone())?;
         Ok(Self {
             ast,
-            lossless: LosslessPolicy::Pst(pst_policy),
+            lossless: LosslessPolicy::Pst(Arc::new(pst_policy)),
         })
     }
 
@@ -4493,7 +4503,7 @@ impl Policy {
 
         Ok(Self {
             ast,
-            lossless: LosslessPolicy::Est(est),
+            lossless: LosslessPolicy::Est(Arc::new(est)),
         })
     }
 
@@ -4524,7 +4534,7 @@ impl Policy {
             ast: est
                 .clone()
                 .try_into_ast_policy_with_depth_limit(id.map(PolicyId::into), depth_limit)?,
-            lossless: LosslessPolicy::Est(est),
+            lossless: LosslessPolicy::Est(Arc::new(est)),
         })
     }
 
@@ -4576,11 +4586,7 @@ impl Policy {
             LosslessPolicy::Empty | LosslessPolicy::Est(_) | LosslessPolicy::Pst(_) => {
                 has_cedar_syntax(self.ast.template()).then(|| self.ast.to_string())
             }
-            LosslessPolicy::Text(text) => self
-                .ast
-                .env()
-                .is_empty()
-                .then(|| text.get(&self.ast).to_owned()),
+            LosslessPolicy::Text(text) => self.is_static().then(|| text.get(&self.ast).to_owned()),
         }
     }
 
@@ -4683,9 +4689,9 @@ pub(crate) enum LosslessTemplate {
     /// An empty representation
     Empty,
     /// EST representation
-    Est(est::Policy),
+    Est(Arc<est::Policy>),
     /// PST representation
-    Pst(pst::Template),
+    Pst(Arc<pst::Template>),
     /// Text representation (templates never carry slot values)
     Text(SourceText),
 }
@@ -4701,9 +4707,9 @@ impl LosslessTemplate {
     fn new_id(&self, id: PolicyId) -> Self {
         match self {
             Self::Pst(pst) => {
-                let mut pst = pst.clone();
+                let mut pst = (**pst).clone();
                 pst.id = id.into();
-                Self::Pst(pst)
+                Self::Pst(Arc::new(pst))
             }
             other => other.clone(),
         }
@@ -4716,10 +4722,25 @@ impl LosslessTemplate {
     ) -> Result<est::Policy, PolicyToJsonError> {
         match self {
             Self::Empty => Ok(fallback_est()),
-            Self::Est(est) => Ok(est.clone()),
-            Self::Pst(pst) => Ok(pst.clone().try_into()?),
+            Self::Est(est) => Ok((**est).clone()),
+            Self::Pst(pst) => Ok((**pst).clone().try_into()?),
             Self::Text(text) => {
                 Ok(parser::parse_policy_or_template_to_est(text).map_err(ParseErrors::from)?)
+            }
+        }
+    }
+
+    /// Consume this `LosslessTemplate` into an owned EST representation.
+    fn into_est(
+        self,
+        fallback_est: impl FnOnce() -> est::Policy,
+    ) -> Result<est::Policy, PolicyToJsonError> {
+        match self {
+            Self::Empty => Ok(fallback_est()),
+            Self::Est(est) => Ok(Arc::unwrap_or_clone(est)),
+            Self::Pst(pst) => Ok(Arc::unwrap_or_clone(pst).try_into()?),
+            Self::Text(text) => {
+                Ok(parser::parse_policy_or_template_to_est(&text).map_err(ParseErrors::from)?)
             }
         }
     }
@@ -4731,8 +4752,8 @@ impl LosslessTemplate {
     ) -> Result<pst::Template, pst::PstConstructionError> {
         match self {
             Self::Empty => fallback_pst(),
-            Self::Est(est) => Ok(est.clone().try_into()?),
-            Self::Pst(pst) => Ok(pst.clone()),
+            Self::Est(est) => Ok((**est).clone().try_into()?),
+            Self::Pst(pst) => Ok((**pst).clone()),
             Self::Text(text) => Ok(parser::parse_policy_or_template_to_est(text)?.try_into()?),
         }
     }
@@ -4744,8 +4765,8 @@ impl LosslessTemplate {
     ) -> Result<pst::Template, pst::PstConstructionError> {
         match self {
             Self::Empty => fallback_pst(),
-            Self::Est(est) => Ok(est.try_into()?),
-            Self::Pst(pst) => Ok(pst),
+            Self::Est(est) => Ok(Arc::unwrap_or_clone(est).try_into()?),
+            Self::Pst(pst) => Ok(Arc::unwrap_or_clone(pst)),
             Self::Text(text) => Ok(parser::parse_policy_or_template_to_est(&text)?.try_into()?),
         }
     }
@@ -4763,16 +4784,20 @@ impl LosslessTemplate {
                     ast::SlotId,
                     cedar_policy_core::entities::EntityUidJson,
                 > = vals.into_iter().map(|(k, v)| (k, v.into())).collect();
-                Ok(LosslessPolicy::Est(est.link(&unwrapped_vals)?))
+                Ok(LosslessPolicy::Est(Arc::new(
+                    Arc::unwrap_or_clone(est).link(&unwrapped_vals)?,
+                )))
             }
             Self::Pst(template) => {
                 let values: HashMap<pst::SlotId, pst::EntityUID> = vals
                     .into_iter()
                     .map(|(k, v)| (k.into(), v.clone().into()))
                     .collect();
-                let pst_policy = pst::LinkedPolicy::new(Arc::new(template), values, link_id.into())
+                let pst_policy = pst::LinkedPolicy::new(template, values, link_id.into())
                     .map_err(est::LinkingError::from)?;
-                Ok(LosslessPolicy::Pst(pst::Policy::Linked(pst_policy)))
+                Ok(LosslessPolicy::Pst(Arc::new(pst::Policy::Linked(
+                    pst_policy,
+                ))))
             }
             Self::Text(text) => Ok(LosslessPolicy::Text(PolicyText::Shared(text))),
         }
@@ -4830,9 +4855,9 @@ pub(crate) enum LosslessPolicy {
     /// An empty representation
     Empty,
     /// EST representation
-    Est(est::Policy),
+    Est(Arc<est::Policy>),
     /// PST representation
-    Pst(pst::Policy),
+    Pst(Arc<pst::Policy>),
     /// Text representation
     Text(PolicyText),
 }
@@ -4849,7 +4874,7 @@ impl LosslessPolicy {
     /// Only the PST variant embeds the ID; other variants are unaffected.
     fn new_id(&self, id: PolicyId) -> Self {
         match self {
-            Self::Pst(pst) => Self::Pst(pst.new_id(id.into())),
+            Self::Pst(pst) => Self::Pst(Arc::new(pst.new_id(id.into()))),
             other => other.clone(),
         }
     }
@@ -4858,11 +4883,11 @@ impl LosslessPolicy {
     fn est(&self, ast: &ast::Policy) -> Result<est::Policy, PolicyToJsonError> {
         match self {
             Self::Empty => Ok(ast.clone().into()),
-            Self::Est(est) => Ok(est.clone()),
+            Self::Est(est) => Ok((**est).clone()),
             Self::Pst(pst) => {
                 // Convert the effective body (with slots resolved for linked policies) to EST
                 // (same behavior as policies from text)
-                match pst {
+                match pst.as_ref() {
                     pst::Policy::Static(sp) => Ok(sp.body().clone().try_into()?),
                     pst::Policy::Linked(lp) => {
                         let static_policy = lp.into_static_policy()?;
@@ -4884,15 +4909,24 @@ impl LosslessPolicy {
         }
     }
 
+    /// Consume this `LosslessPolicy` into an owned EST representation.
+    fn into_est(self, ast: ast::Policy) -> Result<est::Policy, PolicyToJsonError> {
+        match self {
+            Self::Empty => Ok(ast.into()),
+            Self::Est(est) => Ok(Arc::unwrap_or_clone(est)),
+            Self::Pst(_) | Self::Text(_) => self.est(&ast),
+        }
+    }
+
     /// Get the PST representation of this policy.
     fn pst(&self, ast: &ast::Policy) -> Result<pst::Policy, pst::PstConstructionError> {
         match self {
             Self::Empty => pst::Policy::try_from(ast.clone()),
             Self::Est(est) => {
-                let template: pst::Template = est.clone().try_into()?;
+                let template: pst::Template = (**est).clone().try_into()?;
                 Ok(pst::Policy::Static(pst::StaticPolicy::try_from(template)?))
             }
-            Self::Pst(pst) => Ok(pst.clone()),
+            Self::Pst(pst) => Ok((**pst).clone()),
             Self::Text(text) => {
                 let slots = ast.env();
                 let template: pst::Template =
@@ -4916,10 +4950,10 @@ impl LosslessPolicy {
         match self {
             Self::Empty => pst::Policy::try_from(ast),
             Self::Est(est) => {
-                let template: pst::Template = est.try_into()?;
+                let template: pst::Template = Arc::unwrap_or_clone(est).try_into()?;
                 Ok(pst::Policy::Static(pst::StaticPolicy::try_from(template)?))
             }
-            Self::Pst(pst) => Ok(pst),
+            Self::Pst(pst) => Ok(Arc::unwrap_or_clone(pst)),
             Self::Text(_) => self.pst(&ast),
         }
     }
@@ -4933,7 +4967,7 @@ impl LosslessPolicy {
             Self::Pst(pst) => write!(f, "{pst}"), // Does PST -> EST
             Self::Est(est) => write!(f, "{est}"),
             Self::Text(text) => {
-                if ast.env().is_empty() {
+                if ast.is_static() {
                     f.write_str(text.get(ast))
                 } else {
                     match self.est(ast) {
@@ -6687,6 +6721,46 @@ mod test_lossless {
             linked.try_into_pst().unwrap(),
             expected.try_into_pst().unwrap()
         );
+    }
+
+    #[test]
+    fn est_and_pst_clones_share_lossless_representation() {
+        let text_policy =
+            Policy::parse(None, "permit(principal, action, resource) when { 1 == 1 };").unwrap();
+        let json = text_policy.to_json().unwrap();
+        let est_policy = Policy::from_json(None, json).unwrap();
+        let est_cloned = est_policy.clone();
+        assert_matches!(
+            (&est_policy.lossless, &est_cloned.lossless),
+            (LosslessPolicy::Est(a), LosslessPolicy::Est(b)) if std::sync::Arc::ptr_eq(a, b)
+        );
+
+        let pst_policy = Policy::from_pst(text_policy.to_pst().unwrap()).unwrap();
+        let pst_cloned = pst_policy.clone();
+        assert_matches!(
+            (&pst_policy.lossless, &pst_cloned.lossless),
+            (LosslessPolicy::Pst(a), LosslessPolicy::Pst(b)) if std::sync::Arc::ptr_eq(a, b)
+        );
+
+        let text_template =
+            Template::parse(None, "permit(principal == ?principal, action, resource);").unwrap();
+        let est_template = Template::from_json(None, text_template.to_json().unwrap()).unwrap();
+        let est_template_cloned = est_template.clone();
+        assert_matches!(
+            (&est_template.lossless, &est_template_cloned.lossless),
+            (LosslessTemplate::Est(a), LosslessTemplate::Est(b)) if std::sync::Arc::ptr_eq(a, b)
+        );
+
+        let pst_template = Template::from_pst(text_template.to_pst().unwrap()).unwrap();
+        let pst_template_cloned = pst_template.clone();
+        assert_matches!(
+            (&pst_template.lossless, &pst_template_cloned.lossless),
+            (LosslessTemplate::Pst(a), LosslessTemplate::Pst(b)) if std::sync::Arc::ptr_eq(a, b)
+        );
+
+        // LosslessPolicy should stay pointer-sized (+ tag), not bloated by inline EST/PST.
+        assert!(std::mem::size_of::<LosslessPolicy>() <= 3 * std::mem::size_of::<usize>());
+        assert!(std::mem::size_of::<LosslessTemplate>() <= 2 * std::mem::size_of::<usize>());
     }
 
     #[test]
