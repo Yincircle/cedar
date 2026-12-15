@@ -19,8 +19,8 @@
 use std::{hint::black_box, str::FromStr};
 
 use cedar_policy::{
-    Authorizer, Context, Entities, EntityId, EntityTypeName, EntityUid, Policy, PolicySet, Request,
-    RestrictedExpression,
+    Authorizer, Context, Entities, EntityId, EntityTypeName, EntityUid, Policy, PolicyId,
+    PolicySet, Request, RestrictedExpression, Template,
 };
 
 use criterion::{criterion_group, criterion_main, Criterion};
@@ -153,5 +153,29 @@ pub fn criterion_benchmark(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, criterion_benchmark);
+fn cached_policies(c: &mut Criterion) {
+    let mut group = c.benchmark_group("cached_policies");
+    for bytes in [100, 2000, 65536] {
+        let source = |principal: &str| {
+            let body = format!("permit({principal}, action, resource); //");
+            format!("{body}{}", "x".repeat(bytes - body.len()))
+        };
+        let text = source("principal");
+        let policies: Vec<_> = (0..50)
+            .map(|i| Policy::parse(Some(PolicyId::new(format!("p{i}"))), &text).unwrap())
+            .collect();
+        let policy = policies.first().unwrap();
+        let template = Template::parse(None, source("principal == ?principal")).unwrap();
+
+        group.bench_function(format!("policy_clone/{bytes}"), |b| {
+            b.iter(|| black_box(policy).clone())
+        });
+        group.bench_function(format!("template_clone/{bytes}"), |b| {
+            b.iter(|| black_box(&template).clone())
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, criterion_benchmark, cached_policies);
 criterion_main!(benches);
